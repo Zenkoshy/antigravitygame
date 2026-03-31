@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Anti-Gravity Game Prototype</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      background: #000;
+      user-select: none;
+    }
+    #ui {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      color: white;
+      text-shadow: 1px 1px 2px black;
+    }
+    #top-bar {
+      padding: 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+    }
+    .panel {
+      background: rgba(0, 0, 0, 0.5);
+      padding: 15px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      backdrop-filter: blur(4px);
+    }
+    #energy-container {
+      width: 300px;
+    }
+    #energy-bar-bg {
+      width: 100%;
+      height: 20px;
+      background: #333;
+      border-radius: 10px;
+      overflow: hidden;
+      margin-top: 5px;
+      border: 1px solid #555;
+    }
+    #energy-bar-fill {
+      height: 100%;
+      width: 100%;
+      background: linear-gradient(90deg, #00f2fe 0%, #4facfe 100%);
+      transition: width 0.1s linear;
+    }
+    #crosshair {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 10px;
+      height: 10px;
+      background: rgba(255, 255, 255, 0.8);
+      border-radius: 50%;
+      transform: translate(-50%, -50%);
+    }
+    #instructions {
+      padding: 20px;
+      text-align: center;
+      font-size: 18px;
+    }
+    #gravity-indicator {
+      font-size: 24px;
+      font-weight: bold;
+      color: #4facfe;
+    }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div id="top-bar">
+      <div class="panel">
+        <h1>Anti-Gravity Protocol</h1>
+        <p>Current Gravity: <span id="gravity-indicator">DOWN</span></p>
+      </div>
+      <div class="panel" id="energy-container">
+        <div>Gravity Shift Energy: <span id="energy-text">100</span>%</div>
+        <div id="energy-bar-bg"><div id="energy-bar-fill"></div></div>
+      </div>
+    </div>
+    <div id="crosshair"></div>
+    <div id="instructions" class="panel" style="margin: 20px auto; width: 600px; padding: 10px;">
+      <b>Click to start (Pointer Lock)</b><br/>
+      <b>W A S D</b>: Move | <b>Space</b>: Jump<br/>
+      <b>Arrow Keys (Up/Down/Left/Right)</b>: Shift Gravity direction<br/>
+      <b>Shift + Arrow Up/Down</b>: Shift Gravity along Z axis (Forward/Backward)
+    </div>
+  </div>
+
+  <!-- Import maps polyfill -->
+  <script async src="https://unpkg.com/es-module-shims@1.8.0/dist/es-module-shims.js"></script>
+  
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+      }
+    }
+  </script>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import * as CANNON from 'cannon-es';
+
+    // UI Elements
+    const energyBarFill = document.getElementById('energy-bar-fill');
+    const energyText = document.getElementById('energy-text');
+    const gravityIndicator = document.getElementById('gravity-indicator');
+    const instructions = document.getElementById('instructions');
+
+    // Game State
+    const STATE = {
+      energy: 100,
+      maxEnergy: 100,
+      energyRegen: 15, // per second
+      shiftCost: 40,
+      gravityDir: new THREE.Vector3(0, -1, 0),
+      isLocked: false,
+      keys: {}
+    };
+
+    // System Init
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0a0a1a);
+    scene.fog = new THREE.Fog(0x0a0a1a, 10, 100);
+
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    // Physics Init
+    const world = new CANNON.World();
+    world.gravity.set(0, -20, 0); // initial gravity
+    world.broadphase = new CANNON.SAPBroadphase(world);
+    // Friction material
+    const physicsMaterial = new CANNON.Material('standard');
+    const contactMaterial = new CANNON.ContactMaterial(physicsMaterial, physicsMaterial, {
+      friction: 0.1,
+      restitution: 0.0
+    });
+    world.addContactMaterial(contactMaterial);
+
+    // Lighting
+    const ambientLight = new THREE.AmbientLight(0x404040, 2); // Soft white
+    scene.add(ambientLight);
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 2);
+    // We will attach the directional light to the camera so the light always comes from "above" relative to player
+    dirLight.castShadow = true;
+    dirLight.shadow.mapSize.width = 2048;
+    dirLight.shadow.mapSize.height = 2048;
+    dirLight.shadow.camera.near = 0.5;
+    dirLight.shadow.camera.far = 150;
+    dirLight.shadow.camera.left = -50;
+    dirLight.shadow.camera.right = 50;
+    dirLight.shadow.camera.top = 50;
+    dirLight.shadow.camera.bottom = -50;
+    scene.add(dirLight);
+
+    // Camera Rig (handles rotation relative to gravity)
+    // We need a rig: 
+    // gravityAligner (rotates to match gravity "up")
+    //   -> yawObject (rotates left/right on mouse)
+    //      -> pitchObject (rotates up/down on mouse)
+    //         -> camera
+    const gravityAligner = new THREE.Group();
+    const yawObject = new THREE.Group();
+    const pitchObject = new THREE.Group();
+    
+    scene.add(gravityAligner);
+    gravityAligner.add(yawObject);
+    yawObject.add(pitchObject);
+    pitchObject.add(camera);
+    // Default position
+    gravityAligner.position.set(0, 5, 0);
+
+    const targetAlignQuat = new THREE.Quaternion(); // target rotation for gravityAligner
+    const currentAlignQuat = new THREE.Quaternion();
+    
+    // Arrays for syncing Three meshes with Cannon bodies
+    const meshes = [];
+    const bodies = [];
+
+    // Helper to create environments
+    function createBox(size, position, color, isStatic = true) {
+      const halfExtents = new CANNON.Vec3(size[0]/2, size[1]/2, size[2]/2);
+      const boxShape = new CANNON.Box(halfExtents);
+      const boxBody = new CANNON.Body({
+        mass: isStatic ? 0 : 5,
+        position: new CANNON.Vec3(...position),
+        material: physicsMaterial
+      });
+      boxBody.addShape(boxShape);
+      world.addBody(boxBody);
+
+      const geo = new THREE.BoxGeometry(size[0], size[1], size[2]);
+      const mat = new THREE.MeshStandardMaterial({ 
+        color: color, 
+        roughness: 0.7, 
+        metalness: 0.2 
+      });
+      
+      // Give edges a slight emissive glow if it's a dynamic platform
+      if(!isStatic) {
+        mat.emissive = new THREE.Color(color).multiplyScalar(0.2);
+      }
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      scene.add(mesh);
+
+      meshes.push(mesh);
+      bodies.push(boxBody);
+    }
+
+    // Build the Level (A Huge enclosed Box / Space Station)
+    const roomSize = 80;
+    const thickness = 2;
+    // Floor
+    createBox([roomSize, thickness, roomSize], [0, -roomSize/2, 0], 0x222233);
+    // Ceiling
+    createBox([roomSize, thickness, roomSize], [0, roomSize/2, 0], 0x332222);
+    // Walls
+    createBox([thickness, roomSize, roomSize], [-roomSize/2, 0, 0], 0x223322);
+    createBox([thickness, roomSize, roomSize], [roomSize/2, 0, 0], 0x333322);
+    createBox([roomSize, roomSize, thickness], [0, 0, -roomSize/2], 0x223333);
+    createBox([roomSize, roomSize, thickness], [0, 0, roomSize/2], 0x332233);
+
+    // Internal Obstacles / Floating Platforms
+    createBox([10, 2, 10], [10, -20, 10], 0x00f2fe);
+    createBox([10, 2, 10], [-10, -10, -15], 0x4facfe);
+    createBox([4, 20, 4], [20, 0, 20], 0xffaa00);
+    createBox([10, 2, 10], [0, 15, 0], 0xff0055);
+    createBox([15, 15, 2], [-20, 20, -20], 0xaa00aa);
+    
+    // A couple dynamic boxes
+    createBox([2, 2, 2], [5, -30, 5], 0xffffff, false);
+    createBox([2, 2, 2], [8, -30, 5], 0xdddddd, false);
+
+    // Player Setup
+    const radius = 1;
+    const playerShape = new CANNON.Sphere(radius);
+    const playerBody = new CANNON.Body({
+      mass: 5,
+      material: physicsMaterial,
+      fixedRotation: true,
+      linearDamping: 0.9,
+      position: new CANNON.Vec3(0, -30, 0)
+    });
+    playerBody.addShape(playerShape);
+    world.addBody(playerBody);
+
+    // Visual Mesh for Player (Optional, usually we are in first person, but good for shadows)
+    const playerGeo = new THREE.SphereGeometry(radius);
+    const playerMat = new THREE.MeshStandardMaterial({color: 0xffffff, visible: false});
+    const playerMesh = new THREE.Mesh(playerGeo, playerMat);
+    playerMesh.castShadow = true;
+    scene.add(playerMesh);
+
+    // Inputs
+    document.addEventListener('keydown', (e) => STATE.keys[e.code] = true);
+    document.addEventListener('keyup', (e) => STATE.keys[e.code] = false);
+
+    document.addEventListener('mousedown', () => {
+      if (!STATE.isLocked) {
+        document.body.requestPointerLock();
+      }
+    });
+
+    document.addEventListener('pointerlockchange', () => {
+      STATE.isLocked = document.pointerLockElement === document.body;
+      if (STATE.isLocked) {
+        instructions.style.display = 'none';
+      } else {
+        instructions.style.display = 'block';
+      }
+    });
+
+    const PI_2 = Math.PI / 2;
+    document.addEventListener('mousemove', (e) => {
+      if (STATE.isLocked) {
+        const movementX = e.movementX || e.mozMovementX || e.webkitMovementX || 0;
+        const movementY = e.movementY || e.mozMovementY || e.webkitMovementY || 0;
+
+        yawObject.rotation.y -= movementX * 0.002;
+        pitchObject.rotation.x -= movementY * 0.002;
+        pitchObject.rotation.x = Math.max(-PI_2, Math.min(PI_2, pitchObject.rotation.x));
+      }
+    });
+
+    // Gravity Switching Logic
+    function shiftGravity(directionVec, directionName) {
+      if (STATE.energy >= STATE.shiftCost) {
+        // Only shift if it's a different direction
+        if (STATE.gravityDir.distanceTo(directionVec) > 0.01) {
+          STATE.energy -= STATE.shiftCost;
+          STATE.gravityDir.copy(directionVec);
+          
+          // Set Cannon physics gravity
+          const gStrength = 30; // Strong gravity to make it snappy
+          world.gravity.set(
+            directionVec.x * gStrength,
+            directionVec.y * gStrength,
+            directionVec.z * gStrength
+          );
+          
+          // Determine target quaternion for camera aligner
+          // We want the alien's "up" (0,1,0) to align with negative-gravity
+          const targetUp = new THREE.Vector3().copy(directionVec).multiplyScalar(-1).normalize();
+          
+          // Create a quaternion that rotates (0,1,0) to 'targetUp'
+          // We must be careful not to unnecessarily twist the camera.
+          const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0,1,0), targetUp);
+          targetAlignQuat.copy(q);
+
+          gravityIndicator.innerText = directionName;
+          
+          // Flash effect on UI
+          document.body.style.background = '#ffffff';
+          setTimeout(() => document.body.style.background = '#000000', 50);
+        }
+      }
+    }
+
+    // Main Loop
+    const clock = new THREE.Clock();
+    
+    // Physics tuning
+    const jumpVelocity = 15;
+    const moveSpeed = 40;
+    let canJump = false;
+
+    // Contact listener for jump
+    playerBody.addEventListener("collide", function(e){
+      // We check if the normal of the contact is opposite to gravity
+      const contactNormal = new CANNON.Vec3();
+      e.contact.ni.negate(contactNormal);
+      if(e.contact.bj.id === playerBody.id) {
+         contactNormal.negate(contactNormal);
+      }
+      
+      const gDir = new CANNON.Vec3(STATE.gravityDir.x, STATE.gravityDir.y, STATE.gravityDir.z);
+      const dot = contactNormal.dot(gDir);
+      // roughly pointing in gravity direction means we are standing on it
+      if(dot > 0.5) {
+        canJump = true;
+      }
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = clock.getDelta();
+
+      // Regenerate Energy
+      if (STATE.energy < STATE.maxEnergy) {
+        STATE.energy += STATE.energyRegen * dt;
+        if (STATE.energy > STATE.maxEnergy) STATE.energy = STATE.maxEnergy;
+      }
+      // Update UI
+      energyBarFill.style.width = STATE.energy + '%';
+      energyText.innerText = Math.floor(STATE.energy);
+
+      if (STATE.isLocked) {
+        // Handle Gravity Shifts
+        const shiftModifier = STATE.keys['ShiftLeft'] || STATE.keys['ShiftRight'];
+        
+        if (STATE.keys['ArrowDown'] && !shiftModifier) shiftGravity(new THREE.Vector3(0, -1, 0), "DOWN");
+        if (STATE.keys['ArrowUp'] && !shiftModifier) shiftGravity(new THREE.Vector3(0, 1, 0), "UP");
+        if (STATE.keys['ArrowLeft']) shiftGravity(new THREE.Vector3(-1, 0, 0), "LEFT");
+        if (STATE.keys['ArrowRight']) shiftGravity(new THREE.Vector3(1, 0, 0), "RIGHT");
+        if (STATE.keys['ArrowUp'] && shiftModifier) shiftGravity(new THREE.Vector3(0, 0, -1), "FORWARD");
+        if (STATE.keys['ArrowDown'] && shiftModifier) shiftGravity(new THREE.Vector3(0, 0, 1), "BACKWARD");
+
+        // Calculate Movement Relative to Camera and Current Gravity
+        const forward = new THREE.Vector3();
+        camera.getWorldDirection(forward);
+        
+        // Project forward vector onto the plane orthogonal to gravity
+        const gNormal = new THREE.Vector3().copy(STATE.gravityDir).normalize();
+        const dist = forward.dot(gNormal);
+        forward.sub(gNormal.clone().multiplyScalar(dist)).normalize();
+
+        const right = new THREE.Vector3().crossVectors(forward, gNormal).normalize();
+
+        const moveForce = new THREE.Vector3(0,0,0);
+        if (STATE.keys['KeyW']) moveForce.add(forward);
+        if (STATE.keys['KeyS']) moveForce.sub(forward);
+        if (STATE.keys['KeyA']) moveForce.add(right);
+        if (STATE.keys['KeyD']) moveForce.sub(right);
+        
+        if (moveForce.lengthSq() > 0.1) {
+          moveForce.normalize().multiplyScalar(moveSpeed);
+          // Apply velocity (but preserve velocity in gravity direction to allow falling)
+          
+          const currentVel = playerBody.velocity;
+          const currentVelV3 = new THREE.Vector3(currentVel.x, currentVel.y, currentVel.z);
+          
+          // decompose
+          const verticalVelScalar = currentVelV3.dot(gNormal);
+          const verticalVel = gNormal.clone().multiplyScalar(verticalVelScalar);
+          
+          // we only replace horizontal velocity
+          const newVel = verticalVel.clone().add(moveForce);
+          
+          playerBody.velocity.set(newVel.x, newVel.y, newVel.z);
+        }
+
+        // Jump
+        if (STATE.keys['Space'] && canJump) {
+           const jumpVec = gNormal.clone().multiplyScalar(-jumpVelocity);
+           playerBody.velocity.x += jumpVec.x;
+           playerBody.velocity.y += jumpVec.y;
+           playerBody.velocity.z += jumpVec.z;
+           canJump = false;
+        }
+      }
+
+      // Step Physics
+      world.step(1/60, dt, 3);
+
+      // Sync Meshes
+      for (let i = 0; i < meshes.length; i++) {
+        meshes[i].position.copy(bodies[i].position);
+        meshes[i].quaternion.copy(bodies[i].quaternion);
+      }
+      
+      // Update Player Mesh and Camera position
+      playerMesh.position.copy(playerBody.position);
+      gravityAligner.position.copy(playerBody.position);
+      
+      // Smoothly rotate the gravity aligner Frame of Reference
+      currentAlignQuat.slerp(targetAlignQuat, 10 * dt);
+      gravityAligner.quaternion.copy(currentAlignQuat);
+
+      // Light follows camera smoothly
+      dirLight.position.copy(gravityAligner.position).add(STATE.gravityDir.clone().multiplyScalar(-50));
+      dirLight.target = playerMesh;
+
+      renderer.render(scene, camera);
+    }
+
+    // Handle Resize
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    animate();
+  </script>
+</body>
+</html>
